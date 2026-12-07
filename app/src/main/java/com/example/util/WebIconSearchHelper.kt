@@ -20,17 +20,27 @@ import java.net.URL
 import java.net.URLEncoder
 import java.security.MessageDigest
 
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+
 object WebIconSearchHelper {
 
     private const val USER_AGENT = "MishwarAndroid/1.0"
-    private const val MAX_CACHE_FILES = 50
-    private const val MAX_THUMB_PX = 120
+    private const val MAX_CACHE_FILES = 150
+    private const val MAX_THUMB_PX = 112
     private const val MAX_RESULTS = 12
 
-    private val memoryCache = LruCache<String, ImageBitmap>(48)
+    private val memoryCache = LruCache<String, ImageBitmap>(160)
+    private val failedUrls: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
+    private val loadSemaphore = Semaphore(4)
 
     fun getFromMemoryCache(url: String?): ImageBitmap? =
         if (url.isNullOrBlank()) null else memoryCache.get(url)
+
+    fun isKnownFailed(url: String?): Boolean =
+        !url.isNullOrBlank() && failedUrls.contains(url)
 
     private val arabicToEnglishKeywords = mapOf(
         "بيت" to "home house",
@@ -225,39 +235,54 @@ object WebIconSearchHelper {
 
     suspend fun loadThumbnail(context: Context, url: String): ImageBitmap? {
         memoryCache.get(url)?.let { return it }
+        if (failedUrls.contains(url)) return null
 
         return withContext(Dispatchers.IO) {
             memoryCache.get(url)?.let { return@withContext it }
+            if (failedUrls.contains(url)) return@withContext null
 
-            val cacheDir = File(context.cacheDir, "web_icons").apply { mkdirs() }
-            val cacheFile = File(cacheDir, "${hashUrl(url)}.webp")
+            loadSemaphore.withPermit {
+                memoryCache.get(url)?.let { return@withPermit it }
+                if (failedUrls.contains(url)) return@withPermit null
 
-            // 1. Check tiny disk cache
-            if (cacheFile.exists() && cacheFile.length() > 0L) {
-                val decoded = BitmapFactory.decodeFile(cacheFile.absolutePath)?.asImageBitmap()
-                if (decoded != null) {
-                    memoryCache.put(url, decoded)
-                    return@withContext decoded
+                val cacheDir = File(context.cacheDir, "web_icons").apply { mkdirs() }
+                val cacheFile = File(cacheDir, "${hashUrl(url)}.webp")
+
+                // 1. Check tiny disk cache
+                if (cacheFile.exists() && cacheFile.length() > 0L) {
+                    val decoded = BitmapFactory.decodeFile(cacheFile.absolutePath)?.asImageBitmap()
+                    if (decoded != null) {
+                        memoryCache.put(url, decoded)
+                        return@withPermit decoded
+                    }
                 }
-            }
 
-            // 2. Download once, downsample to <= 120px, save tiny WEBP
-            val bytes = downloadImageBytes(url) ?: return@withContext null
-            val bitmap = decodeSampledBitmap(bytes, MAX_THUMB_PX) ?: return@withContext null
-            val scaled = scaleDownBitmap(bitmap, MAX_THUMB_PX)
-
-            try {
-                FileOutputStream(cacheFile).use { out ->
-                    @Suppress("DEPRECATION")
-                    scaled.compress(Bitmap.CompressFormat.WEBP, 78, out)
+                // 2. Download once, downsample to <= MAX_THUMB_PX, save tiny WEBP
+                val bytes = downloadImageBytes(url)
+                if (bytes == null) {
+                    failedUrls.add(url)
+                    return@withPermit null
                 }
-                pruneOldCacheFiles(cacheDir)
-            } catch (_: Exception) {
-            }
+                val bitmap = decodeSampledBitmap(bytes, MAX_THUMB_PX)
+                if (bitmap == null) {
+                    failedUrls.add(url)
+                    return@withPermit null
+                }
+                val scaled = scaleDownBitmap(bitmap, MAX_THUMB_PX)
 
-            val imgBitmap = scaled.asImageBitmap()
-            memoryCache.put(url, imgBitmap)
-            imgBitmap
+                try {
+                    FileOutputStream(cacheFile).use { out ->
+                        @Suppress("DEPRECATION")
+                        scaled.compress(Bitmap.CompressFormat.WEBP, 75, out)
+                    }
+                    pruneOldCacheFiles(cacheDir)
+                } catch (_: Exception) {
+                }
+
+                val imgBitmap = scaled.asImageBitmap()
+                memoryCache.put(url, imgBitmap)
+                imgBitmap
+            }
         }
     }
 

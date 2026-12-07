@@ -21,6 +21,12 @@ object MishwarAlarmScheduler {
     private const val REQUEST_CODE_5MIN = 5003
     private const val REQUEST_CODE_EXPIRED = 5004
 
+    fun canScheduleExactAlarms(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return false
+        return alarmManager.canScheduleExactAlarms()
+    }
+
     fun scheduleAlarms(context: Context, session: TimerSession) {
         cancelAlarms(context)
         if (!session.isActive || session.targetEndTimeMillis <= 0L) return
@@ -30,21 +36,27 @@ object MishwarAlarmScheduler {
         val target = session.targetEndTimeMillis
 
         // 30 min before end
-        val time30Min = target - (30 * 60 * 1000L)
-        if (time30Min > now) {
-            setExactAlarm(context, alarmManager, REQUEST_CODE_30MIN, ACTION_ALARM_30MIN, time30Min)
+        if (session.alert30Min) {
+            val time30Min = target - (30 * 60 * 1000L)
+            if (time30Min > now) {
+                setExactAlarm(context, alarmManager, REQUEST_CODE_30MIN, ACTION_ALARM_30MIN, time30Min)
+            }
         }
 
         // 10 min before end
-        val time10Min = target - (10 * 60 * 1000L)
-        if (time10Min > now) {
-            setExactAlarm(context, alarmManager, REQUEST_CODE_10MIN, ACTION_ALARM_10MIN, time10Min)
+        if (session.alert10Min) {
+            val time10Min = target - (10 * 60 * 1000L)
+            if (time10Min > now) {
+                setExactAlarm(context, alarmManager, REQUEST_CODE_10MIN, ACTION_ALARM_10MIN, time10Min)
+            }
         }
 
         // 5 min before end
-        val time5Min = target - (5 * 60 * 1000L)
-        if (time5Min > now) {
-            setExactAlarm(context, alarmManager, REQUEST_CODE_5MIN, ACTION_ALARM_5MIN, time5Min)
+        if (session.alert5Min) {
+            val time5Min = target - (5 * 60 * 1000L)
+            if (time5Min > now) {
+                setExactAlarm(context, alarmManager, REQUEST_CODE_5MIN, ACTION_ALARM_5MIN, time5Min)
+            }
         }
 
         // Exact end time

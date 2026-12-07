@@ -10,5 +10,6 @@ data class LocationHistoryEntity(
     val latitude: Double,
     val longitude: Double,
     val timestamp: Long = System.currentTimeMillis(),
-    val imageUri: String? = null
+    val imageUri: String? = null,
+    val lastUsedTimestamp: Long = 0L
 )

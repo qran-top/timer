@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -31,13 +32,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.LocationHistoryEntity
+import com.example.model.AddressSortMode
 import com.example.ui.components.AddressCardItem
 import com.example.ui.components.LocationEditorBottomSheet
 import com.example.ui.components.QuickTimerCard
-import com.example.ui.components.getDayOfWeekName
 import com.example.util.LocationHelper
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -48,33 +50,36 @@ fun MainScreen(
 ) {
     val context = LocalContext.current
     val savedLocations by viewModel.savedLocations.collectAsStateWithLifecycle()
+    val addressUiItems by viewModel.addressUiItems.collectAsStateWithLifecycle()
+    val groupedAddressItems by viewModel.groupedAddressItems.collectAsStateWithLifecycle()
+    val sortMode by viewModel.sortMode.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val timerSession by viewModel.timerSession.collectAsStateWithLifecycle()
+    val alertPrefs by viewModel.alertPrefs.collectAsStateWithLifecycle()
     val pendingImportUri by viewModel.pendingImportUri.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
-    val locationPreview by viewModel.currentLocationPreview.collectAsStateWithLifecycle()
-    val isFetchingLocation by viewModel.isFetchingLocation.collectAsStateWithLifecycle()
-    val webIconResults by viewModel.webIconResults.collectAsStateWithLifecycle()
-    val isSearchingWebIcons by viewModel.isSearchingWebIcons.collectAsStateWithLifecycle()
 
     var showAddSheet by remember { mutableStateOf(false) }
     var editingLocation by remember { mutableStateOf<LocationHistoryEntity?>(null) }
-    var searchQuery by remember { mutableStateOf("") }
     var showSearchBar by remember { mutableStateOf(false) }
-    var groupByDay by remember { mutableStateOf(false) }
     var hasLocationPermission by remember {
         mutableStateOf(LocationHelper.hasLocationPermission(context))
     }
 
     val snackbarHostState = remember { SnackbarHostState() }
 
-    val permissionLauncher = rememberLauncherForActivityResult(
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
         hasLocationPermission = LocationHelper.hasLocationPermission(context)
         if (hasLocationPermission && showAddSheet) {
-            viewModel.fetchCurrentLocationPreview()
+            viewModel.fetchCurrentLocationPreview(forceFreshFix = false)
         }
     }
+
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { /* User responded to notification permission */ }
 
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -98,32 +103,37 @@ fun MainScreen(
         viewModel.clearStatusMessage()
     }
 
-    val openAddAddressFlow = {
-        viewModel.clearWebIconSearch()
-        hasLocationPermission = LocationHelper.hasLocationPermission(context)
-        if (!hasLocationPermission) {
-            val perms = mutableListOf(
-                Manifest.permission.ACCESS_FINE_LOCATION,
-                Manifest.permission.ACCESS_COARSE_LOCATION
-            )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                perms.add(Manifest.permission.POST_NOTIFICATIONS)
+    // Open Add sheet WITHOUT waking GPS radio automatically (checks passive cache only)
+    val openAddAddressFlow = remember(viewModel, context) {
+        {
+            viewModel.clearWebIconSearch()
+            hasLocationPermission = LocationHelper.hasLocationPermission(context)
+            if (hasLocationPermission) {
+                viewModel.checkCachedLocationOnly()
+            } else {
+                viewModel.cancelLocationFetch()
             }
-            permissionLauncher.launch(perms.toTypedArray())
-        } else {
-            viewModel.fetchCurrentLocationPreview()
+            showAddSheet = true
         }
-        showAddSheet = true
     }
 
-    val filteredLocations = remember(savedLocations, searchQuery) {
-        if (searchQuery.isBlank()) savedLocations
-        else savedLocations.filter { it.name.contains(searchQuery.trim(), ignoreCase = true) }
+    // Stable item callbacks so LazyColumn skips recomposing unchanged cards while scrolling
+    val onOpenMapsCallback = remember(viewModel, context) {
+        { loc: LocationHistoryEntity ->
+            viewModel.markLocationUsed(loc)
+            openMapsNavigation(context, loc)
+        }
     }
-
-    val groupedLocations = remember(filteredLocations, groupByDay) {
-        if (!groupByDay) emptyMap()
-        else filteredLocations.groupBy { "أيام ${getDayOfWeekName(it.timestamp)}" }
+    val onEditCallback = remember(viewModel) {
+        { loc: LocationHistoryEntity ->
+            viewModel.clearWebIconSearch()
+            editingLocation = loc
+        }
+    }
+    val onDeleteCallback = remember(viewModel) {
+        { loc: LocationHistoryEntity ->
+            viewModel.deleteSavedLocation(loc)
+        }
     }
 
     Scaffold(
@@ -163,14 +173,22 @@ fun MainScreen(
                     .fillMaxSize()
                     .widthIn(max = 640.dp)
                     .padding(horizontal = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // 1. Quick 1h / 2h / 3h / 4h Timer Card
+                // 1. Quick 1h / 2h / 3h / 4h Snapped Timer Card + 30/10/5m alert toggles
                 QuickTimerCard(
                     session = timerSession,
+                    alertPrefs = alertPrefs,
+                    onToggleAlert = { viewModel.toggleAlertPreference(it) },
                     onStartTimer = { hours ->
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.POST_NOTIFICATIONS
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (!granted) {
+                                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
                         }
                         viewModel.startTimer(hours)
                     },
@@ -204,20 +222,10 @@ fun MainScreen(
                     Spacer(modifier = Modifier.weight(1f))
 
                     if (savedLocations.isNotEmpty()) {
-                        FilterChip(
-                            selected = groupByDay,
-                            onClick = { groupByDay = !groupByDay },
-                            label = { Text("حسب اليوم", fontSize = 12.sp) },
-                            leadingIcon = if (groupByDay) {
-                                { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(14.dp)) }
-                            } else null,
-                            modifier = Modifier.height(34.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
                         IconButton(
                             onClick = {
                                 showSearchBar = !showSearchBar
-                                if (!showSearchBar) searchQuery = ""
+                                if (!showSearchBar) viewModel.setSearchQuery("")
                             },
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
@@ -232,16 +240,44 @@ fun MainScreen(
                     }
                 }
 
+                // Sort Chips Row (الأحدث | حسب الاسم | حسب اليوم)
+                if (savedLocations.isNotEmpty()) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        SortModeChip(
+                            label = "الأحدث",
+                            selected = sortMode == AddressSortMode.RECENT,
+                            onClick = { viewModel.setSortMode(AddressSortMode.RECENT) },
+                            testTag = "sort_recent_chip"
+                        )
+                        SortModeChip(
+                            label = "حسب الاسم",
+                            selected = sortMode == AddressSortMode.NAME,
+                            onClick = { viewModel.setSortMode(AddressSortMode.NAME) },
+                            testTag = "sort_name_chip"
+                        )
+                        SortModeChip(
+                            label = "حسب اليوم",
+                            selected = sortMode == AddressSortMode.DAY,
+                            onClick = { viewModel.setSortMode(AddressSortMode.DAY) },
+                            testTag = "sort_day_chip"
+                        )
+                    }
+                }
+
                 // Optional Search Bar
                 AnimatedVisibility(visible = showSearchBar && savedLocations.isNotEmpty()) {
                     OutlinedTextField(
                         value = searchQuery,
-                        onValueChange = { searchQuery = it },
+                        onValueChange = { viewModel.setSearchQuery(it) },
                         placeholder = { Text("ابحث باسم العنوان...") },
                         leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                         trailingIcon = {
                             if (searchQuery.isNotEmpty()) {
-                                IconButton(onClick = { searchQuery = "" }) {
+                                IconButton(onClick = { viewModel.setSearchQuery("") }) {
                                     Icon(Icons.Default.Clear, contentDescription = "مسح البحث")
                                 }
                             }
@@ -263,7 +299,7 @@ fun MainScreen(
                             .fillMaxWidth()
                             .weight(1f)
                     )
-                } else if (filteredLocations.isEmpty()) {
+                } else if (addressUiItems.isEmpty()) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -285,51 +321,53 @@ fun MainScreen(
                             .weight(1f)
                             .testTag("address_list")
                     ) {
-                        if (groupByDay) {
-                            groupedLocations.forEach { (dayHeader, locs) ->
-                                stickyHeader(key = "header_$dayHeader") {
+                        if (sortMode == AddressSortMode.DAY) {
+                            groupedAddressItems.forEach { group ->
+                                stickyHeader(
+                                    key = "header_${group.dayOfWeek}",
+                                    contentType = "day_header"
+                                ) {
                                     Surface(
                                         color = MaterialTheme.colorScheme.background,
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Text(
-                                            text = dayHeader,
+                                            text = group.headerTitle,
                                             style = MaterialTheme.typography.labelLarge,
-                                            color = MaterialTheme.colorScheme.primary,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (group.isToday) {
+                                                MaterialTheme.colorScheme.secondary
+                                            } else {
+                                                MaterialTheme.colorScheme.primary
+                                            },
                                             modifier = Modifier.padding(vertical = 4.dp, horizontal = 4.dp)
                                         )
                                     }
                                 }
                                 items(
-                                    items = locs,
-                                    key = { it.id },
+                                    items = group.items,
+                                    key = { it.entity.id },
                                     contentType = { "address_item" }
-                                ) { loc ->
+                                ) { item ->
                                     AddressCardItem(
-                                        location = loc,
-                                        onOpenMaps = { openMapsNavigation(context, loc) },
-                                        onEdit = {
-                                            viewModel.clearWebIconSearch()
-                                            editingLocation = loc
-                                        },
-                                        onDelete = { viewModel.deleteSavedLocation(loc) }
+                                        item = item,
+                                        onOpenMaps = onOpenMapsCallback,
+                                        onEdit = onEditCallback,
+                                        onDelete = onDeleteCallback
                                     )
                                 }
                             }
                         } else {
                             items(
-                                items = filteredLocations,
-                                key = { it.id },
+                                items = addressUiItems,
+                                key = { it.entity.id },
                                 contentType = { "address_item" }
-                            ) { loc ->
+                            ) { item ->
                                 AddressCardItem(
-                                    location = loc,
-                                    onOpenMaps = { openMapsNavigation(context, loc) },
-                                    onEdit = {
-                                        viewModel.clearWebIconSearch()
-                                        editingLocation = loc
-                                    },
-                                    onDelete = { viewModel.deleteSavedLocation(loc) }
+                                    item = item,
+                                    onOpenMaps = onOpenMapsCallback,
+                                    onEdit = onEditCallback,
+                                    onDelete = onDeleteCallback
                                 )
                             }
                         }
@@ -339,8 +377,13 @@ fun MainScreen(
         }
     }
 
-    // Add Address Sheet
+    // Isolated Add Address Sheet so GPS/Web-search updates never recompose MainScreen's LazyColumn
     if (showAddSheet) {
+        val locationPreview by viewModel.currentLocationPreview.collectAsStateWithLifecycle()
+        val isFetchingLocation by viewModel.isFetchingLocation.collectAsStateWithLifecycle()
+        val webIconResults by viewModel.webIconResults.collectAsStateWithLifecycle()
+        val isSearchingWebIcons by viewModel.isSearchingWebIcons.collectAsStateWithLifecycle()
+
         LocationEditorBottomSheet(
             existingLocation = null,
             locationPreview = locationPreview,
@@ -350,15 +393,20 @@ fun MainScreen(
             isSearchingWebIcons = isSearchingWebIcons,
             onSearchWebIcons = { viewModel.searchWebIcons(it) },
             onRequestLocationPermission = {
-                permissionLauncher.launch(
+                locationPermissionLauncher.launch(
                     arrayOf(
                         Manifest.permission.ACCESS_FINE_LOCATION,
                         Manifest.permission.ACCESS_COARSE_LOCATION
                     )
                 )
             },
-            onRetryFetchLocation = { viewModel.fetchCurrentLocationPreview() },
-            onDismiss = { showAddSheet = false },
+            onFetchLocationClick = { forceFresh ->
+                viewModel.fetchCurrentLocationPreview(forceFreshFix = forceFresh)
+            },
+            onDismiss = {
+                viewModel.cancelLocationFetch()
+                showAddSheet = false
+            },
             onSave = { name, icon, manualLatLng ->
                 viewModel.saveNewLocation(name, icon, manualLatLng)
                 showAddSheet = false
@@ -366,8 +414,11 @@ fun MainScreen(
         )
     }
 
-    // Edit Address Sheet
+    // Isolated Edit Address Sheet (never touches GPS!)
     editingLocation?.let { loc ->
+        val webIconResults by viewModel.webIconResults.collectAsStateWithLifecycle()
+        val isSearchingWebIcons by viewModel.isSearchingWebIcons.collectAsStateWithLifecycle()
+
         LocationEditorBottomSheet(
             existingLocation = loc,
             locationPreview = null,
@@ -377,7 +428,7 @@ fun MainScreen(
             isSearchingWebIcons = isSearchingWebIcons,
             onSearchWebIcons = { viewModel.searchWebIcons(it) },
             onRequestLocationPermission = {},
-            onRetryFetchLocation = {},
+            onFetchLocationClick = {},
             onDismiss = { editingLocation = null },
             onSave = { updatedName, updatedIcon, _ ->
                 viewModel.updateSavedLocation(
@@ -409,6 +460,26 @@ fun MainScreen(
             }
         )
     }
+}
+
+@Composable
+private fun SortModeChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    testTag: String
+) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = { Text(label, fontSize = 12.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal) },
+        leadingIcon = if (selected) {
+            { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(14.dp)) }
+        } else null,
+        modifier = Modifier
+            .height(34.dp)
+            .testTag(testTag)
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

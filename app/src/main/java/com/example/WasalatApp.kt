@@ -26,7 +26,10 @@ class WasalatApp : Application() {
             this,
             AppDatabase::class.java,
             "wasalat_database"
-        ).fallbackToDestructiveMigration().build()
+        )
+            .addMigrations(AppDatabase.MIGRATION_2_3)
+            .fallbackToDestructiveMigration()
+            .build()
 
         repository = LocationHistoryRepository(database.locationHistoryDao())
 

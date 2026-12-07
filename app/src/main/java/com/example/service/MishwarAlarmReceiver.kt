@@ -36,13 +36,19 @@ class MishwarAlarmReceiver : BroadcastReceiver() {
 
                 when (action) {
                     MishwarAlarmScheduler.ACTION_ALARM_30MIN -> {
-                        SoundAlarmManager.triggerTimerReminder(context.applicationContext, minutesLeft = 30)
+                        if (session.alert30Min) {
+                            SoundAlarmManager.triggerTimerReminder(context.applicationContext, minutesLeft = 30)
+                        }
                     }
                     MishwarAlarmScheduler.ACTION_ALARM_10MIN -> {
-                        SoundAlarmManager.triggerTimerReminder(context.applicationContext, minutesLeft = 10)
+                        if (session.alert10Min) {
+                            SoundAlarmManager.triggerTimerReminder(context.applicationContext, minutesLeft = 10)
+                        }
                     }
                     MishwarAlarmScheduler.ACTION_ALARM_5MIN -> {
-                        SoundAlarmManager.triggerTimerReminder(context.applicationContext, minutesLeft = 5)
+                        if (session.alert5Min) {
+                            SoundAlarmManager.triggerTimerReminder(context.applicationContext, minutesLeft = 5)
+                        }
                     }
                     MishwarAlarmScheduler.ACTION_ALARM_EXPIRED -> {
                         SoundAlarmManager.triggerTimerExpiredAlert(context.applicationContext)

@@ -10,7 +10,7 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface LocationHistoryDao {
-    @Query("SELECT * FROM location_history ORDER BY timestamp DESC")
+    @Query("SELECT * FROM location_history ORDER BY CASE WHEN lastUsedTimestamp > 0 THEN lastUsedTimestamp ELSE timestamp END DESC")
     fun getAllLocations(): Flow<List<LocationHistoryEntity>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -21,6 +21,9 @@ interface LocationHistoryDao {
 
     @Update
     suspend fun updateLocation(location: LocationHistoryEntity)
+
+    @Query("UPDATE location_history SET lastUsedTimestamp = :usedAt WHERE id = :id")
+    suspend fun markLocationUsed(id: Int, usedAt: Long)
 
     @Query("DELETE FROM location_history WHERE id = :id")
     suspend fun deleteLocationById(id: Int)

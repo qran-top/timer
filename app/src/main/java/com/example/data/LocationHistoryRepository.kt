@@ -9,5 +9,7 @@ class LocationHistoryRepository(private val dao: LocationHistoryDao) {
     suspend fun insertAll(locations: List<LocationHistoryEntity>) = dao.insertAll(locations)
     suspend fun replaceAll(locations: List<LocationHistoryEntity>) = dao.replaceAll(locations)
     suspend fun update(location: LocationHistoryEntity) = dao.updateLocation(location)
+    suspend fun markUsed(id: Int, usedAt: Long = System.currentTimeMillis()) =
+        dao.markLocationUsed(id, usedAt)
     suspend fun deleteById(id: Int) = dao.deleteLocationById(id)
 }

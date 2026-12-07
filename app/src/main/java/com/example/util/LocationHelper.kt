@@ -22,6 +22,10 @@ import kotlin.coroutines.resume
 
 object LocationHelper {
 
+    private const val FRESH_CACHE_MAX_AGE_MS = 60_000L
+    private const val FRESH_CACHE_MAX_ACCURACY_M = 80f
+    private const val SINGLE_FIX_TIMEOUT_MS = 5_000L
+
     fun hasLocationPermission(context: Context): Boolean {
         val fine = ContextCompat.checkSelfPermission(
             context,
@@ -36,15 +40,56 @@ object LocationHelper {
         return fine || coarse
     }
 
+    /**
+     * Reads only the OS last-known cached location WITHOUT activating the GPS radio.
+     * Returns null if no recent (<= 60s) accurate cached fix exists.
+     */
     @SuppressLint("MissingPermission")
-    suspend fun getCurrentLocation(context: Context): LocationPoint? = withContext(Dispatchers.IO) {
+    suspend fun getRecentCachedLocationWithoutGps(context: Context): LocationPoint? =
+        withContext(Dispatchers.IO) {
+            if (!hasLocationPermission(context)) return@withContext null
+            val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+                ?: return@withContext null
+
+            val lastKnown = getBestLastKnownLocation(lm) ?: return@withContext null
+            val age = System.currentTimeMillis() - lastKnown.time
+            val accurateEnough = !lastKnown.hasAccuracy() || lastKnown.accuracy <= FRESH_CACHE_MAX_ACCURACY_M
+            if (age > FRESH_CACHE_MAX_AGE_MS || !accurateEnough) return@withContext null
+
+            val address = withTimeoutOrNull(1500L) {
+                getAddressText(context, lastKnown.latitude, lastKnown.longitude)
+            } ?: ""
+
+            LocationPoint(
+                latitude = lastKnown.latitude,
+                longitude = lastKnown.longitude,
+                accuracy = lastKnown.accuracy,
+                timestamp = lastKnown.time,
+                addressName = address
+            )
+        }
+
+    /**
+     * Strictly on-demand single location fix.
+     * Reuses a fresh cached fix if available (unless [forceFreshFix] is true), otherwise wakes
+     * location hardware for a SINGLE fix and immediately releases/cancels it upon completion
+     * or coroutine cancellation.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun getCurrentLocation(
+        context: Context,
+        forceFreshFix: Boolean = false
+    ): LocationPoint? = withContext(Dispatchers.IO) {
         if (!hasLocationPermission(context)) return@withContext null
 
         val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
             ?: return@withContext null
 
         val lastKnown = getBestLastKnownLocation(lm)
-        val isFreshEnough = lastKnown != null && (System.currentTimeMillis() - lastKnown.time) < 20_000L
+        val isFreshEnough = !forceFreshFix &&
+            lastKnown != null &&
+            (System.currentTimeMillis() - lastKnown.time) < FRESH_CACHE_MAX_AGE_MS &&
+            (!lastKnown.hasAccuracy() || lastKnown.accuracy <= FRESH_CACHE_MAX_ACCURACY_M)
 
         val rawLocation: Location? = if (isFreshEnough) {
             lastKnown
@@ -71,13 +116,15 @@ object LocationHelper {
     private suspend fun fetchSingleLocation(
         context: Context,
         lm: LocationManager
-    ): Location? = withTimeoutOrNull(4500L) {
+    ): Location? = withTimeoutOrNull(SINGLE_FIX_TIMEOUT_MS) {
         val provider = pickBestProvider(lm) ?: return@withTimeoutOrNull null
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             suspendCancellableCoroutine { cont ->
                 val signal = CancellationSignal()
-                cont.invokeOnCancellation { signal.cancel() }
+                cont.invokeOnCancellation {
+                    try { signal.cancel() } catch (_: Exception) {}
+                }
                 try {
                     lm.getCurrentLocation(
                         provider,
@@ -87,6 +134,7 @@ object LocationHelper {
                         if (cont.isActive) cont.resume(loc)
                     }
                 } catch (_: Exception) {
+                    try { signal.cancel() } catch (_: Exception) {}
                     if (cont.isActive) cont.resume(null)
                 }
             }
@@ -94,7 +142,7 @@ object LocationHelper {
             suspendCancellableCoroutine { cont ->
                 val listener = object : LocationListener {
                     override fun onLocationChanged(location: Location) {
-                        lm.removeUpdates(this)
+                        try { lm.removeUpdates(this) } catch (_: Exception) {}
                         if (cont.isActive) cont.resume(location)
                     }
 
@@ -110,6 +158,7 @@ object LocationHelper {
                     @Suppress("DEPRECATION")
                     lm.requestSingleUpdate(provider, listener, Looper.getMainLooper())
                 } catch (_: Exception) {
+                    try { lm.removeUpdates(listener) } catch (_: Exception) {}
                     if (cont.isActive) cont.resume(null)
                 }
             }

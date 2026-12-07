@@ -1,5 +1,9 @@
 package com.example.ui.components
 
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.fadeIn
@@ -23,6 +27,7 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
@@ -31,7 +36,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -50,8 +54,12 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.example.R
 import com.example.data.LocationHistoryEntity
+import com.example.model.AddressUiItem
 import com.example.model.LocationPoint
+import com.example.model.TimerAlertPrefs
 import com.example.model.TimerSession
+import com.example.model.computeSnappedTargetMillis
+import com.example.service.MishwarAlarmScheduler
 import com.example.util.WebIconSearchHelper
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
@@ -61,58 +69,56 @@ import java.util.Locale
 import kotlin.math.max
 
 /**
- * Displays either a cached/remote internet icon URL or a clean default location pin.
+ * Lightweight avatar displaying either a cached/remote icon URL or a crisp default pin.
+ * Avoids spinning progress animations inside scrolling lists for 60fps smoothness.
  */
 @Composable
 fun AddressAvatar(
     imageUri: String?,
-    size: Dp = 50.dp,
+    size: Dp = 48.dp,
     modifier: Modifier = Modifier
 ) {
-    val context = LocalContext.current
     val isWebUrl = !imageUri.isNullOrBlank() &&
         (imageUri.startsWith("http://") || imageUri.startsWith("https://"))
 
     if (isWebUrl) {
-        var bitmap by remember(imageUri) {
-            mutableStateOf(WebIconSearchHelper.getFromMemoryCache(imageUri))
+        val url = imageUri!!
+        val context = LocalContext.current
+        var bitmap by remember(url) {
+            mutableStateOf(WebIconSearchHelper.getFromMemoryCache(url))
         }
-        var loadFailed by remember(imageUri) { mutableStateOf(false) }
+        val knownFailed = remember(url) { WebIconSearchHelper.isKnownFailed(url) }
 
-        LaunchedEffect(imageUri) {
-            if (bitmap != null) return@LaunchedEffect
-            loadFailed = false
-            bitmap = WebIconSearchHelper.loadThumbnail(context, imageUri!!)
-            if (bitmap == null) loadFailed = true
+        if (bitmap == null && !knownFailed) {
+            LaunchedEffect(url) {
+                bitmap = WebIconSearchHelper.loadThumbnail(context, url)
+            }
         }
 
-        Box(
-            modifier = modifier
-                .size(size)
-                .clip(CircleShape)
-                .background(Color.White)
-                .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), CircleShape),
-            contentAlignment = Alignment.Center
-        ) {
-            val loaded = bitmap
-            if (loaded != null) {
-                Image(
-                    bitmap = loaded,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else if (loadFailed) {
+        val loaded = bitmap
+        if (loaded != null) {
+            Image(
+                bitmap = loaded,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = modifier
+                    .size(size)
+                    .clip(CircleShape)
+                    .background(Color.White)
+                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f), CircleShape)
+            )
+        } else {
+            Box(
+                modifier = modifier
+                    .size(size)
+                    .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
                 Icon(
                     imageVector = Icons.Default.Place,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(size * 0.5f)
-                )
-            } else {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(size * 0.36f),
-                    strokeWidth = 2.dp
                 )
             }
         }
@@ -121,20 +127,20 @@ fun AddressAvatar(
         Box(
             modifier = modifier
                 .size(size)
-                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f), CircleShape),
+                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f), CircleShape),
             contentAlignment = Alignment.Center
         ) {
             if (legacySymbol != null) {
                 Text(
                     text = legacySymbol,
-                    fontSize = (size.value * 0.48f).sp
+                    fontSize = (size.value * 0.46f).sp
                 )
             } else {
                 Icon(
                     imageVector = Icons.Default.Place,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(size * 0.52f)
+                    modifier = Modifier.size(size * 0.5f)
                 )
             }
         }
@@ -143,12 +149,15 @@ fun AddressAvatar(
 
 /**
  * Compact Quick Timer Card:
- * - Idle: 4 crisp one-tap buttons (1h, 2h, 3h, 4h) starting immediately from now.
+ * - Idle: 4 crisp one-tap buttons (1h, 2h, 3h, 4h) snapped to nearest :00 / :15 / :30 / :45
+ *   + interactive reminder toggles (30m, 10m, 5m).
  * - Active: Live HH:MM:SS countdown ticking ONLY while UI is visible (zero background battery).
  */
 @Composable
 fun QuickTimerCard(
     session: TimerSession,
+    alertPrefs: TimerAlertPrefs,
+    onToggleAlert: (Int) -> Unit,
     onStartTimer: (Int) -> Unit,
     onAdjustMinutes: (Int) -> Unit,
     onCancelTimer: () -> Unit,
@@ -161,10 +170,15 @@ fun QuickTimerCard(
         modifier = modifier
     ) { isActive ->
         if (!isActive) {
-            IdleTimerCard(onStartTimer = onStartTimer)
+            IdleTimerCard(
+                alertPrefs = alertPrefs,
+                onToggleAlert = onToggleAlert,
+                onStartTimer = onStartTimer
+            )
         } else {
             ActiveTimerCard(
                 session = session,
+                onToggleAlert = onToggleAlert,
                 onAdjustMinutes = onAdjustMinutes,
                 onCancelTimer = onCancelTimer
             )
@@ -174,17 +188,32 @@ fun QuickTimerCard(
 
 @Composable
 private fun IdleTimerCard(
+    alertPrefs: TimerAlertPrefs,
+    onToggleAlert: (Int) -> Unit,
     onStartTimer: (Int) -> Unit
 ) {
-    val now = remember { System.currentTimeMillis() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    // Update once per minute ONLY while visible so snapped targets stay exact with zero battery cost
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val current = System.currentTimeMillis()
+                now = current
+                val millisToNextMinute = 60_000L - (current % 60_000L) + 150L
+                delay(millisToNextMinute)
+            }
+        }
+    }
+
     val timeFormat = remember { SimpleDateFormat("hh:mm a", Locale.getDefault()) }
 
     Surface(
         color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(22.dp),
-        tonalElevation = 2.dp,
-        shadowElevation = 1.dp,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
+        tonalElevation = 1.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("timer_picker_card")
@@ -211,28 +240,36 @@ private fun IdleTimerCard(
                         modifier = Modifier.size(18.dp)
                     )
                 }
-                Spacer(modifier = Modifier.width(10.dp))
-                Text(
-                    text = "مؤقت سريع",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Spacer(modifier = Modifier.weight(1f))
-                Text(
-                    text = "تنبيه 30د • 10د • 5د",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "مؤقت سريع",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "يُقرّب تلقائياً لأقرب تمام أو ربع أو نصف",
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 listOf(1, 2, 3, 4).forEach { hours ->
-                    val targetStr = timeFormat.format(Date(now + hours * 3600_000L))
+                    val snappedMillis = remember(now / 60_000L, hours) {
+                        computeSnappedTargetMillis(now, hours)
+                    }
+                    val targetStr = remember(snappedMillis) {
+                        timeFormat.format(Date(snappedMillis))
+                    }
                     Surface(
                         onClick = { onStartTimer(hours) },
                         shape = RoundedCornerShape(16.dp),
@@ -240,13 +277,13 @@ private fun IdleTimerCard(
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
                         modifier = Modifier
                             .weight(1f)
-                            .defaultMinSize(minHeight = 64.dp)
+                            .defaultMinSize(minHeight = 62.dp)
                             .testTag("btn_duration_${hours}h")
                     ) {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center,
-                            modifier = Modifier.padding(vertical = 10.dp, horizontal = 4.dp)
+                            modifier = Modifier.padding(vertical = 9.dp, horizontal = 4.dp)
                         ) {
                             Text(
                                 text = when (hours) {
@@ -255,7 +292,7 @@ private fun IdleTimerCard(
                                     else -> "$hours ساعات"
                                 },
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 14.sp,
+                                fontSize = 13.sp,
                                 color = MaterialTheme.colorScheme.primary,
                                 maxLines = 1
                             )
@@ -263,6 +300,7 @@ private fun IdleTimerCard(
                             Text(
                                 text = targetStr,
                                 fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1
                             )
@@ -270,6 +308,101 @@ private fun IdleTimerCard(
                     }
                 }
             }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Interactive reminder pills: 30m, 10m, 5m
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Notifications,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(15.dp)
+                )
+                Text(
+                    text = "تنبيه قبل:",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                AlertTogglePill(
+                    label = "30 د",
+                    selected = alertPrefs.alert30Min,
+                    onClick = { onToggleAlert(30) },
+                    testTag = "alert_toggle_30m"
+                )
+                AlertTogglePill(
+                    label = "10 د",
+                    selected = alertPrefs.alert10Min,
+                    onClick = { onToggleAlert(10) },
+                    testTag = "alert_toggle_10m"
+                )
+                AlertTogglePill(
+                    label = "5 د",
+                    selected = alertPrefs.alert5Min,
+                    onClick = { onToggleAlert(5) },
+                    testTag = "alert_toggle_5m"
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AlertTogglePill(
+    label: String,
+    selected: Boolean,
+    passed: Boolean = false,
+    onClick: () -> Unit,
+    testTag: String
+) {
+    val bgColor = when {
+        passed -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+        selected -> MaterialTheme.colorScheme.secondaryContainer
+        else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+    }
+    val contentColor = when {
+        passed -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+        selected -> MaterialTheme.colorScheme.onSecondaryContainer
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val borderColor = if (selected && !passed) {
+        MaterialTheme.colorScheme.secondary.copy(alpha = 0.4f)
+    } else {
+        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+    }
+
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        color = bgColor,
+        border = BorderStroke(1.dp, borderColor),
+        modifier = Modifier
+            .heightIn(min = 30.dp)
+            .testTag(testTag)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+        ) {
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = null,
+                    tint = contentColor,
+                    modifier = Modifier.size(12.dp)
+                )
+                Spacer(modifier = Modifier.width(3.dp))
+            }
+            Text(
+                text = label,
+                fontSize = 11.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                color = contentColor
+            )
         }
     }
 }
@@ -277,15 +410,19 @@ private fun IdleTimerCard(
 @Composable
 private fun ActiveTimerCard(
     session: TimerSession,
+    onToggleAlert: (Int) -> Unit,
     onAdjustMinutes: (Int) -> Unit,
     onCancelTimer: () -> Unit
 ) {
+    val context = LocalContext.current
     var currentTime by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var canExactAlarm by remember { mutableStateOf(MishwarAlarmScheduler.canScheduleExactAlarms(context)) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
     // Only tick when app is actively in foreground (zero battery in background)
     LaunchedEffect(session.isActive, session.targetEndTimeMillis, lifecycleOwner) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            canExactAlarm = MishwarAlarmScheduler.canScheduleExactAlarms(context)
             while (session.isActive) {
                 currentTime = System.currentTimeMillis()
                 delay(1000L)
@@ -335,7 +472,7 @@ private fun ActiveTimerCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
+                .padding(14.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Row(
@@ -369,12 +506,12 @@ private fun ActiveTimerCard(
                 )
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
             Text(
                 text = String.format(Locale.US, "%02d:%02d:%02d", hoursLeft, minutesLeft, secondsLeft),
                 style = TextStyle(
-                    fontSize = 40.sp,
+                    fontSize = 38.sp,
                     fontWeight = FontWeight.Black,
                     fontFeatureSettings = "tnum",
                     letterSpacing = 1.5.sp,
@@ -383,7 +520,7 @@ private fun ActiveTimerCard(
                 modifier = Modifier.testTag("countdown_timer_text")
             )
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
             LinearProgressIndicator(
                 progress = { progress },
@@ -395,7 +532,67 @@ private fun ActiveTimerCard(
                 trackColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.7f)
             )
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Active reminder status / toggles
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "التنبيهات:",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                AlertTogglePill(
+                    label = "30 د",
+                    selected = session.alert30Min,
+                    passed = remainingSec <= 1800L,
+                    onClick = { onToggleAlert(30) },
+                    testTag = "active_alert_30m"
+                )
+                AlertTogglePill(
+                    label = "10 د",
+                    selected = session.alert10Min,
+                    passed = remainingSec <= 600L,
+                    onClick = { onToggleAlert(10) },
+                    testTag = "active_alert_10m"
+                )
+                AlertTogglePill(
+                    label = "5 د",
+                    selected = session.alert5Min,
+                    passed = remainingSec <= 300L,
+                    onClick = { onToggleAlert(5) },
+                    testTag = "active_alert_5m"
+                )
+            }
+
+            if (!canExactAlarm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !isExpired) {
+                Spacer(modifier = Modifier.height(6.dp))
+                TextButton(
+                    onClick = {
+                        try {
+                            val intent = Intent(
+                                Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                            context.startActivity(intent)
+                        } catch (_: Exception) {
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(30.dp)
+                ) {
+                    Text(
+                        text = "فعّل التنبيه الدقيق لضمان وصول التنبيه في وقته",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
 
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -444,23 +641,22 @@ private fun ActiveTimerCard(
 }
 
 /**
- * Address Book Item Card
+ * Lightweight, shadow-free Address Book Item Card optimized for zero-jank LazyColumn scrolling.
  */
 @Composable
 fun AddressCardItem(
-    location: LocationHistoryEntity,
-    onOpenMaps: () -> Unit,
-    onEdit: () -> Unit,
-    onDelete: () -> Unit,
+    item: AddressUiItem,
+    onOpenMaps: (LocationHistoryEntity) -> Unit,
+    onEdit: (LocationHistoryEntity) -> Unit,
+    onDelete: (LocationHistoryEntity) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val location = item.entity
     Surface(
-        onClick = onOpenMaps,
-        shape = RoundedCornerShape(18.dp),
+        onClick = { onOpenMaps(location) },
+        shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 1.dp,
-        shadowElevation = 1.dp,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f)),
         modifier = modifier
             .fillMaxWidth()
             .testTag("address_item_${location.id}")
@@ -471,7 +667,7 @@ fun AddressCardItem(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            AddressAvatar(imageUri = location.imageUri, size = 50.dp)
+            AddressAvatar(imageUri = location.imageUri, size = 48.dp)
 
             Spacer(modifier = Modifier.width(12.dp))
 
@@ -488,20 +684,30 @@ fun AddressCardItem(
                     Icon(
                         painter = painterResource(R.drawable.ic_directions),
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.secondary,
-                        modifier = Modifier.size(14.dp)
+                        tint = if (item.hasBeenUsed) {
+                            MaterialTheme.colorScheme.secondary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                        },
+                        modifier = Modifier.size(13.dp)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = getDayOfWeekName(location.timestamp),
+                        text = item.usageSubtitle,
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (item.hasBeenUsed) {
+                            MaterialTheme.colorScheme.secondary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
 
             IconButton(
-                onClick = onEdit,
+                onClick = { onEdit(location) },
                 modifier = Modifier.minimumInteractiveComponentSize()
             ) {
                 Icon(
@@ -512,7 +718,7 @@ fun AddressCardItem(
             }
 
             IconButton(
-                onClick = onDelete,
+                onClick = { onDelete(location) },
                 modifier = Modifier.minimumInteractiveComponentSize()
             ) {
                 Icon(
@@ -526,7 +732,8 @@ fun AddressCardItem(
 }
 
 /**
- * Clean Add / Edit Address Modal Sheet (No quick presets, features Web Icon Search like WhatsApp!)
+ * Clean Add / Edit Address Modal Sheet.
+ * GPS is strictly OFF unless the user taps "تحديد موقعي" or taps Save without coordinates.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -539,7 +746,7 @@ fun LocationEditorBottomSheet(
     isSearchingWebIcons: Boolean,
     onSearchWebIcons: (String) -> Unit,
     onRequestLocationPermission: () -> Unit,
-    onRetryFetchLocation: () -> Unit,
+    onFetchLocationClick: (forceFresh: Boolean) -> Unit,
     onDismiss: () -> Unit,
     onSave: (name: String, icon: String, manualLatLng: Pair<Double, Double>?) -> Unit
 ) {
@@ -556,7 +763,7 @@ fun LocationEditorBottomSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val parsedManual = remember(manualCoordsText) { parseCoordinatesFromText(manualCoordsText) }
-    val canSave = isEdit || locationPreview != null || parsedManual != null
+    val canSave = isEdit || parsedManual != null || locationPreview != null || hasLocationPermission
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -570,7 +777,7 @@ fun LocationEditorBottomSheet(
                 .padding(horizontal = 18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Header with Live Icon Preview + GPS Status + Quick Top Save
+            // Header with Live Icon Preview + On-Demand GPS Control
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
@@ -584,6 +791,15 @@ fun LocationEditorBottomSheet(
                     )
                     if (!isEdit) {
                         when {
+                            parsedManual != null -> {
+                                Text(
+                                    text = "✓ سيتم استخدام الإحداثيات اليدوية (بدون GPS)",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                             !hasLocationPermission -> {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
@@ -608,41 +824,68 @@ fun LocationEditorBottomSheet(
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = "جاري تحديد موقعك...",
+                                        text = "جاري التقاط الموقع لمرة واحدة...",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.primary
                                     )
                                 }
                             }
                             locationPreview != null -> {
-                                Text(
-                                    text = if (locationPreview.addressName.isNotBlank())
-                                        "✓ ${locationPreview.addressName}"
-                                    else
-                                        "✓ تم تحديد موقعك الحالي",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.secondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            else -> {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        text = "تعذر تحديد الموقع",
+                                        text = if (locationPreview.addressName.isNotBlank())
+                                            "✓ ${locationPreview.addressName}"
+                                        else
+                                            "✓ تم التقاط موقعك (الـ GPS متوقف)",
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.error
+                                        color = MaterialTheme.colorScheme.secondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
                                     )
                                     TextButton(
-                                        onClick = onRetryFetchLocation,
-                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                        onClick = { onFetchLocationClick(true) },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(28.dp)
                                     ) {
-                                        Text("تحديث", fontSize = 12.sp)
+                                        Text("تحديث", fontSize = 11.sp)
                                     }
                                 }
                             }
+                            else -> {
+                                Text(
+                                    text = "الـ GPS متوقف لتوفير البطارية",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
+                }
+            }
+
+            // Explicit On-Demand GPS Capture Button (only when adding and not yet captured)
+            if (!isEdit && hasLocationPermission && locationPreview == null && parsedManual == null) {
+                OutlinedButton(
+                    onClick = { onFetchLocationClick(false) },
+                    enabled = !isFetchingLocation,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp)
+                        .testTag("capture_gps_btn")
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_my_location),
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (isFetchingLocation) "جاري تحديد الموقع..." else "تحديد موقعي الآن (GPS)",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp
+                    )
                 }
             }
 
@@ -742,7 +985,7 @@ fun LocationEditorBottomSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f, fill = false)
-                    .heightIn(max = 280.dp)
+                    .heightIn(max = 260.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -751,14 +994,14 @@ fun LocationEditorBottomSheet(
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 120.dp)
+                        .heightIn(min = 110.dp)
                 ) {
                     when {
                         isSearchingWebIcons -> {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(140.dp),
+                                    .height(130.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -776,7 +1019,7 @@ fun LocationEditorBottomSheet(
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(18.dp),
+                                    .padding(16.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
@@ -788,7 +1031,7 @@ fun LocationEditorBottomSheet(
                             }
                         }
                         else -> {
-                            val rows = webIconResults.chunked(4)
+                            val rows = remember(webIconResults) { webIconResults.chunked(4) }
                             Column(
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier.padding(10.dp)
@@ -862,7 +1105,7 @@ fun LocationEditorBottomSheet(
                         parsedManual
                     )
                 },
-                enabled = canSave,
+                enabled = canSave && !isFetchingLocation,
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -873,8 +1116,12 @@ fun LocationEditorBottomSheet(
                 Icon(Icons.Default.Check, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = if (isEdit) "حفظ التعديلات" else "حفظ العنوان",
-                    fontSize = 16.sp,
+                    text = when {
+                        isEdit -> "حفظ التعديلات"
+                        locationPreview == null && parsedManual == null -> "تحديد الموقع وحفظ العنوان"
+                        else -> "حفظ العنوان"
+                    },
+                    fontSize = 15.sp,
                     fontWeight = FontWeight.Bold
                 )
             }
@@ -904,9 +1151,11 @@ private fun WebResultThumbnail(url: String) {
             modifier = Modifier.fillMaxSize()
         )
     } else {
-        CircularProgressIndicator(
-            modifier = Modifier.size(20.dp),
-            strokeWidth = 2.dp
+        Icon(
+            imageVector = Icons.Default.Place,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.outlineVariant,
+            modifier = Modifier.size(22.dp)
         )
     }
 }
