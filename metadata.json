@@ -1,0 +1,8 @@
+{
+  "name": "Remix مشوار",
+  "description": "تطبيق مشوار لتنبيه العائلة بارتجاج تلقائي عند اقتراب الأب بمؤقت النزول الذكي الفوري وبأعلى توفير للبطارية",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

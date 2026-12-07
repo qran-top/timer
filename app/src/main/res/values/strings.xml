@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">مشوار</string>
+    <string name="app_tagline">سجل العناوين والمؤقت السريع</string>
+    <string name="notif_channel_alert">تنبيهات المؤقت</string>
+</resources>
